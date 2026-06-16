@@ -1,0 +1,153 @@
+metadata:
+  description: Overnight W4A16 large-M sweep for gfx1151, seeded from the current winner policy.
+  intent:
+    - Keep the trusted <=16384 configs from the latest tuned policy.
+    - Sweep only large production prompt shapes that were not covered before.
+    - Focus on B-only WMMA variants plus grouped-M launch swizzles for better B reuse.
+    - Avoid reviving the old full ring-buffer and decode variants for large M.
+  command: /opt/python/bin/python gemm_w4a16/benchmark_w4a16.py --tune --configs gemm_w4a16/tuning_sweep.yaml --seed-tuned-config gemm_w4a16/tuned_configs.yaml --output gemm_w4a16/tuned_configs.yaml --timeout-seconds 900
+  replay_command: /opt/python/bin/python gemm_w4a16/benchmark_w4a16.py --tuned-config gemm_w4a16/tuned_configs.yaml --timeout-seconds 900
+  compare_command: /opt/python/bin/python gemm_w4a16/compare_rdna3_w4a16.py --m-sizes 1,2,4,8,12,16,24,32,40,48,56,64,80,96,112,128,144,160,176,192,224,256,384,512,768,1024,1536,2048,4096,8192,16384,20480,24576,32768,40960,49152,65536 --n-sizes 5120 --k 5120 --group-size 128 --dtype bf16 --warmup 10 --iters 40 --mojo-repeats 1 --tuned-config gemm_w4a16/tuned_configs.yaml --timeout-seconds 900 --output-md gemm_w4a16/mojo_vs_rdna3_w4a16_overnight_65536.md --output-yaml gemm_w4a16/mojo_vs_rdna3_w4a16_overnight_65536.yaml
+  shapes:
+    seeded_from_current_policy: [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384]
+    tuned_large_m: [20480, 24576, 32768, 40960, 49152, 65536]
+  schema: w4a16-sweep-v3
+defaults:
+  n: 5120
+  k: 5120
+  group: 128
+  swizzle: 0
+  group_m: 0
+  lds_swizzle: false
+  qpack_load: true
+  bf16_deq: false
+  scale_after_group: false
+  even_n: true
+  decode_threads: 64
+  decode_block_k: 256
+  decode_rows: 1
+  pad: 8
+  warmup_iters: 8
+  timed_iters: 30
+  verify: false
+params:
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly
+  bm: [256]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [4]
+  stages: [3, 4]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4, 8, 16]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly
+  bm: [256]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [2, 4]
+  stages: [2, 3, 4]
+  qv: [8]
+  startup_all: [true, false]
+  group_m: [0]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly
+  bm: [256]
+  bn: [64]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [1]
+  prod: [2, 4]
+  stages: [3, 4]
+  qv: [8]
+  startup_all: [false]
+  group_m: [0, 4, 8]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly
+  bm: [384]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [2, 4]
+  stages: [2, 3]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly
+  bm: [512]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [2, 4]
+  stages: [2, 3]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly
+  bm: [512]
+  bn: [64]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [1]
+  prod: [2, 4]
+  stages: [2, 3]
+  qv: [8, 16]
+  startup_all: [false]
+  group_m: [0, 4]
+- m: [32768, 49152, 65536]
+  variant: ring_bonly
+  bm: [768]
+  bn: [128]
+  bk: [64]
+  warps_m: [12]
+  warps_n: [2]
+  prod: [2, 4]
+  stages: [2, 3]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly_sync
+  bm: [256]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [2]
+  stages: [3]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4, 8]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly_sync
+  bm: [384]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [2]
+  stages: [3]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4]
+- m: [20480, 24576, 32768, 40960, 49152, 65536]
+  variant: ring_bonly_sync
+  bm: [512]
+  bn: [128]
+  bk: [64]
+  warps_m: [8]
+  warps_n: [2]
+  prod: [2]
+  stages: [3]
+  qv: [8, 16]
+  startup_all: [true]
+  group_m: [0, 4]

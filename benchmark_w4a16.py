@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import itertools
+import json
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover - tqdm is optional for minimal envs.
+    tqdm = None
+
+
+KERNEL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = KERNEL_DIR.parent
+RUNNER = KERNEL_DIR / "benchmark_runner.mojo"
+DEFAULT_MOJO = "/opt/python/bin/mojo"
+DEFAULT_BUILD_CACHE_DIR = KERNEL_DIR / ".build_cache"
+MOJO_CACHE_SOURCES = (
+    KERNEL_DIR / "benchmark_runner.mojo",
+    KERNEL_DIR / "common.mojo",
+    KERNEL_DIR / "kernel.mojo",
+    KERNEL_DIR / "ring_buffer.mojo",
+)
+
+
+class FlowList(list):
+    pass
+
+
+class FlowDict(dict):
+    pass
+
+
+class PolicyDumper(yaml.SafeDumper):
+    pass
+
+
+def _flow_list_representer(dumper: yaml.SafeDumper, data: FlowList):
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=True)
+
+
+def _flow_dict_representer(dumper: yaml.SafeDumper, data: FlowDict):
+    return dumper.represent_mapping("tag:yaml.org,2002:map", data, flow_style=True)
+
+
+PolicyDumper.add_representer(FlowList, _flow_list_representer)
+PolicyDumper.add_representer(FlowDict, _flow_dict_representer)
+
+
+def with_flow_lists(value: Any) -> Any:
+    if isinstance(value, list):
+        return FlowList(with_flow_lists(item) for item in value)
+    if isinstance(value, dict):
+        return {key: with_flow_lists(item) for key, item in value.items()}
+    return value
+
+
+def dump_policy_yaml(payload: dict[str, Any]) -> str:
+    styled_payload = {
+        key: (
+            [FlowDict(with_flow_lists(item)) for item in value]
+            if key == "configs"
+            else with_flow_lists(value)
+        )
+        for key, value in payload.items()
+    }
+    return yaml.dump(
+        styled_payload,
+        Dumper=PolicyDumper,
+        sort_keys=False,
+        width=1000,
+    )
+
+
+VARIANTS = {
+    "ring",
+    "kpacked_dot2",
+    "wmma16",
+    "ring_bonly",
+    "ring_bonly_sync",
+}
+
+VARIANT_DESCRIPTIONS = {
+    "ring": "full ring-buffer A+B LDS staging",
+    "kpacked_dot2": "K-packed split-K decode with fdot2 reduction",
+    "wmma16": "split-K WMMA16 decode path",
+    "ring_bonly": "B-only ring-buffer WMMA path",
+    "ring_bonly_sync": "single-stage synchronized B-only WMMA path",
+}
+
+
+def variant_flags(variant: str) -> dict[str, bool]:
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown W4A16 kernel variant: {variant}")
+    return {
+        "use_decode_kernel": False,
+        "use_splitk_decode_kernel": False,
+        "use_kpacked_decode_kernel": variant == "kpacked_dot2",
+        "use_kpacked_dot2": variant == "kpacked_dot2",
+        "use_wmma16_kernel": variant == "wmma16",
+        "use_ring_bonly_kernel": variant == "ring_bonly",
+        "use_ring_bonly_sync_kernel": variant == "ring_bonly_sync",
+    }
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    m: int
+    n: int
+    k: int
+    bm: int
+    bn: int
+    bk: int
+    group_size: int = 128
+    warps_m: int = 1
+    warps_n: int = 2
+    ring_producer_warps: int = 1
+    ring_stages: int = 2
+    block_swizzle_scale: int = 0
+    group_size_m: int = 0
+    use_lds_swizzle: bool = False
+    ring_startup_all_warps: bool = True
+    load_b_by_qpack: bool = True
+    qpack_k_vector_width: int = 2
+    dequant_b_in_bf16: bool = False
+    scale_after_group: bool = True
+    assume_even_n: bool = False
+    use_decode_kernel: bool = False
+    use_splitk_decode_kernel: bool = False
+    use_kpacked_decode_kernel: bool = False
+    use_kpacked_dot2: bool = False
+    use_wmma16_kernel: bool = False
+    use_ring_bonly_kernel: bool = False
+    use_ring_bonly_sync_kernel: bool = False
+    decode_threads: int = 64
+    decode_block_k: int = 256
+    decode_m_rows: int = 1
+    smem_pad: int = 8
+    warmup_iters: int = 20
+    timed_iters: int = 100
+    verify: bool = False
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return self.m, self.n, self.k
+
+    @property
+    def variant(self) -> str:
+        if self.use_kpacked_decode_kernel and self.use_kpacked_dot2:
+            return "kpacked_dot2"
+        if self.use_wmma16_kernel:
+            return "wmma16"
+        if self.use_ring_bonly_kernel:
+            return "ring_bonly"
+        if self.use_ring_bonly_sync_kernel:
+            return "ring_bonly_sync"
+        if not (
+            self.use_decode_kernel
+            or self.use_splitk_decode_kernel
+            or self.use_kpacked_decode_kernel
+            or self.use_kpacked_dot2
+            or self.use_wmma16_kernel
+            or self.use_ring_bonly_kernel
+            or self.use_ring_bonly_sync_kernel
+        ):
+            return "ring"
+        raise ValueError(f"no compact variant name for {format_config(self)}")
+
+    @classmethod
+    def from_policy_dict(
+        cls,
+        data: dict[str, Any],
+        defaults: dict[str, Any],
+        verify: bool | None = None,
+    ) -> "RunConfig":
+        def get(name: str, default: Any = None) -> Any:
+            return data.get(name, defaults.get(name, default))
+
+        tile = get("tile")
+        warps = get("warps")
+        decode = get("decode", defaults.get("decode", [64, 256, 1]))
+        variant = str(get("variant", "ring"))
+        return cls(
+            m=int(get("m")),
+            n=int(get("n")),
+            k=int(get("k")),
+            bm=int(tile[0]),
+            bn=int(tile[1]),
+            bk=int(tile[2]),
+            group_size=int(get("group", 128)),
+            warps_m=int(warps[0]),
+            warps_n=int(warps[1]),
+            ring_producer_warps=int(get("prod", 1)),
+            ring_stages=int(get("stages", 2)),
+            block_swizzle_scale=int(get("swizzle", 0)),
+            group_size_m=int(get("group_m", 0)),
+            use_lds_swizzle=bool(get("lds_swizzle", False)),
+            ring_startup_all_warps=bool(get("startup_all", True)),
+            load_b_by_qpack=bool(get("qpack_load", True)),
+            qpack_k_vector_width=int(get("qv", 2)),
+            dequant_b_in_bf16=bool(get("bf16_deq", False)),
+            scale_after_group=bool(get("scale_after_group", True)),
+            assume_even_n=bool(get("even_n", False)),
+            **variant_flags(variant),
+            decode_threads=int(decode[0]),
+            decode_block_k=int(decode[1]),
+            decode_m_rows=int(decode[2]),
+            smem_pad=int(get("pad", 8)),
+            warmup_iters=int(get("warmup_iters", 20)),
+            timed_iters=int(get("timed_iters", 100)),
+            verify=bool(get("verify", False) if verify is None else verify),
+        )
+
+    def to_policy_dict(
+        self, mean_ms: float, defaults: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        data = {
+            "m": self.m,
+            "n": self.n,
+            "k": self.k,
+            "group": self.group_size,
+            "variant": self.variant,
+            "tile": [self.bm, self.bn, self.bk],
+            "warps": [self.warps_m, self.warps_n],
+            "prod": self.ring_producer_warps,
+            "stages": self.ring_stages,
+            "swizzle": self.block_swizzle_scale,
+            "group_m": self.group_size_m,
+            "lds_swizzle": self.use_lds_swizzle,
+            "startup_all": self.ring_startup_all_warps,
+            "qpack_load": self.load_b_by_qpack,
+            "qv": self.qpack_k_vector_width,
+            "bf16_deq": self.dequant_b_in_bf16,
+            "scale_after_group": self.scale_after_group,
+            "even_n": self.assume_even_n,
+            "decode": [
+                self.decode_threads,
+                self.decode_block_k,
+                self.decode_m_rows,
+            ],
+            "pad": self.smem_pad,
+            "warmup_iters": self.warmup_iters,
+            "timed_iters": self.timed_iters,
+            "mean_ms": mean_ms,
+        }
+        defaults = defaults or {}
+        return {
+            key: value
+            for key, value in data.items()
+            if key in ("m", "variant", "tile", "warps", "mean_ms")
+            or defaults.get(key) != value
+        }
+
+
+def timestamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def sweep_values(value: Any) -> list[Any]:
+    if value is None:
+        return [None]
+    return value if isinstance(value, list) else [value]
+
+
+def format_config(cfg: RunConfig) -> str:
+    return (
+        f"shape={cfg.m}x{cfg.n}x{cfg.k} "
+        f"config=({cfg.variant}, {cfg.bm}, {cfg.bn}, {cfg.bk}, G={cfg.group_size}, "
+        f"warps={cfg.warps_m}x{cfg.warps_n}, prod={cfg.ring_producer_warps}, "
+        f"stages={cfg.ring_stages}, lds_swizzle={int(cfg.use_lds_swizzle)}, "
+        f"startup_all={int(cfg.ring_startup_all_warps)}, "
+        f"qpack={int(cfg.load_b_by_qpack)}, kvec={cfg.qpack_k_vector_width}, "
+        f"bf16_deq={int(cfg.dequant_b_in_bf16)}, "
+        f"scale_group={int(cfg.scale_after_group)}, "
+        f"even_n={int(cfg.assume_even_n)}, "
+        f"decode={int(cfg.use_decode_kernel)}, "
+        f"splitk_decode={int(cfg.use_splitk_decode_kernel)}, "
+        f"kpacked_decode={int(cfg.use_kpacked_decode_kernel)}, "
+        f"kpacked_dot2={int(cfg.use_kpacked_dot2)}, "
+        f"wmma16={int(cfg.use_wmma16_kernel)}, "
+        f"ring_bonly={int(cfg.use_ring_bonly_kernel)}, "
+        f"ring_bonly_sync={int(cfg.use_ring_bonly_sync_kernel)}, "
+        f"decode_threads={cfg.decode_threads}, "
+        f"decode_block_k={cfg.decode_block_k}, "
+        f"decode_m_rows={cfg.decode_m_rows}, pad={cfg.smem_pad})"
+    )
+
+
+def invalid_reason(cfg: RunConfig) -> str | None:
+    if cfg.n % 8:
+        return "N must be divisible by 8"
+    if cfg.k % cfg.group_size:
+        return "K must be divisible by GROUP_SIZE"
+    if cfg.bk > cfg.group_size:
+        return "BK must be <= GROUP_SIZE"
+    if cfg.group_size % cfg.bk:
+        return "GROUP_SIZE must be divisible by BK"
+    if cfg.bk % 16:
+        return "BK must be divisible by 16"
+    if cfg.bm % (cfg.warps_m * 16):
+        return "BM must be divisible by WARPS_M * 16"
+    if cfg.bn % (cfg.warps_n * 16):
+        return "BN must be divisible by WARPS_N * 16"
+    if cfg.ring_producer_warps < 1:
+        return "RING_PRODUCER_WARPS must be positive"
+    if cfg.ring_stages < 1:
+        return "NUM_STAGES must be positive"
+    max_qpack_k_vector_width = 8 if cfg.use_lds_swizzle else 16
+    if cfg.qpack_k_vector_width < 1 or cfg.qpack_k_vector_width > max_qpack_k_vector_width:
+        return f"QPACK_K_VECTOR_WIDTH must be between 1 and {max_qpack_k_vector_width}"
+    if cfg.bk % cfg.qpack_k_vector_width:
+        return "BK must be divisible by QPACK_K_VECTOR_WIDTH"
+    if cfg.decode_threads < 1:
+        return "DECODE_THREADS must be positive"
+    if cfg.decode_block_k < 1:
+        return "DECODE_BLOCK_K must be positive"
+    if cfg.decode_block_k % 2:
+        return "DECODE_BLOCK_K must be even"
+    if cfg.decode_m_rows < 1:
+        return "DECODE_M_ROWS must be positive"
+    decode_modes = (
+        int(cfg.use_decode_kernel)
+        + int(cfg.use_splitk_decode_kernel)
+        + int(cfg.use_kpacked_decode_kernel)
+        + int(cfg.use_wmma16_kernel)
+        + int(cfg.use_ring_bonly_kernel)
+        + int(cfg.use_ring_bonly_sync_kernel)
+    )
+    if decode_modes > 1:
+        return "choose only one decode kernel mode"
+    if cfg.use_kpacked_decode_kernel and cfg.k % 8:
+        return "K must be divisible by 8 for k-packed decode"
+    if cfg.use_kpacked_decode_kernel and cfg.decode_block_k % 8:
+        return "DECODE_BLOCK_K must be divisible by 8 for k-packed decode"
+    if cfg.use_kpacked_dot2 and not cfg.use_kpacked_decode_kernel:
+        return "USE_KPACKED_DOT2 requires USE_KPACKED_DECODE_KERNEL"
+    if cfg.use_wmma16_kernel and cfg.k % 16:
+        return "K must be divisible by 16 for WMMA16"
+    if cfg.use_wmma16_kernel and cfg.n % 16:
+        return "N must be divisible by 16 for WMMA16"
+    if cfg.use_wmma16_kernel and cfg.decode_block_k % 16:
+        return "DECODE_BLOCK_K must be divisible by 16 for WMMA16"
+    if cfg.m < 1 or cfg.n < 1 or cfg.k < 1:
+        return "M, N, and K must be positive"
+    return None
+
+
+def _bool_define(value: bool) -> str:
+    return "True" if value else "False"
+
+
+def compile_defines(cfg: RunConfig) -> dict[str, str]:
+    return {
+        "MAX_M": str(cfg.m),
+        "MAX_N": str(cfg.n),
+        "MAX_K": str(cfg.k),
+        "BM": str(cfg.bm),
+        "BN": str(cfg.bn),
+        "BK": str(cfg.bk),
+        "GROUP_SIZE": str(cfg.group_size),
+        "WARPS_M": str(cfg.warps_m),
+        "WARPS_N": str(cfg.warps_n),
+        "RING_PRODUCER_WARPS": str(cfg.ring_producer_warps),
+        "NUM_STAGES": str(cfg.ring_stages),
+        "BLOCK_SWIZZLE_SCALE": str(cfg.block_swizzle_scale),
+        "GROUP_SIZE_M": str(cfg.group_size_m),
+        "USE_LDS_SWIZZLE": _bool_define(cfg.use_lds_swizzle),
+        "RING_STARTUP_ALL_WARPS": _bool_define(cfg.ring_startup_all_warps),
+        "LOAD_B_BY_QPACK": _bool_define(cfg.load_b_by_qpack),
+        "QPACK_K_VECTOR_WIDTH": str(cfg.qpack_k_vector_width),
+        "DEQUANT_B_IN_BF16": _bool_define(cfg.dequant_b_in_bf16),
+        "SCALE_AFTER_GROUP": _bool_define(cfg.scale_after_group),
+        "USE_DECODE_KERNEL": _bool_define(cfg.use_decode_kernel),
+        "USE_SPLITK_DECODE_KERNEL": _bool_define(cfg.use_splitk_decode_kernel),
+        "USE_KPACKED_DECODE_KERNEL": _bool_define(cfg.use_kpacked_decode_kernel),
+        "USE_KPACKED_DOT2": _bool_define(cfg.use_kpacked_dot2),
+        "USE_WMMA16_KERNEL": _bool_define(cfg.use_wmma16_kernel),
+        "USE_RING_BONLY_KERNEL": _bool_define(cfg.use_ring_bonly_kernel),
+        "USE_RING_BONLY_SYNC_KERNEL": _bool_define(cfg.use_ring_bonly_sync_kernel),
+        "DECODE_THREADS": str(cfg.decode_threads),
+        "DECODE_BLOCK_K": str(cfg.decode_block_k),
+        "DECODE_M_ROWS": str(cfg.decode_m_rows),
+        "SMEM_PAD": str(cfg.smem_pad),
+        "ASSUME_EVEN_K": _bool_define(cfg.k % cfg.bk == 0),
+        "ASSUME_EVEN_N": _bool_define(cfg.assume_even_n),
+        "ASSUME_EVEN_MN": _bool_define(cfg.m % cfg.bm == 0 and cfg.n % cfg.bn == 0),
+        "WARMUP_ITERS": str(cfg.warmup_iters),
+        "BENCH_ITERS": str(cfg.timed_iters),
+        "VERIFY": _bool_define(cfg.verify),
+    }
+
+
+def define_args(cfg: RunConfig) -> list[str]:
+    args: list[str] = []
+    for key, value in compile_defines(cfg).items():
+        args.extend(["-D", f"{key}={value}"])
+    return args
+
+
+def build_command(cfg: RunConfig, mojo_bin: str, target_accelerator: str | None) -> list[str]:
+    cmd = [mojo_bin, "run"]
+    if target_accelerator:
+        cmd.extend(["--target-accelerator", target_accelerator])
+    cmd.extend(define_args(cfg))
+    cmd.append(str(RUNNER))
+    return cmd
+
+
+def build_binary_command(
+    cfg: RunConfig,
+    mojo_bin: str,
+    target_accelerator: str | None,
+    output_path: Path,
+) -> list[str]:
+    cmd = [mojo_bin, "build"]
+    if target_accelerator:
+        cmd.extend(["--target-accelerator", target_accelerator])
+    cmd.extend(define_args(cfg))
+    cmd.extend(["-o", str(output_path), str(RUNNER)])
+    return cmd
+
+
+def source_digest() -> str:
+    digest = hashlib.sha256()
+    for path in MOJO_CACHE_SOURCES:
+        digest.update(str(path.relative_to(KERNEL_DIR)).encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def cache_key(
+    cfg: RunConfig,
+    mojo_bin: str,
+    target_accelerator: str | None,
+    src_digest: str | None = None,
+) -> str:
+    payload = {
+        "source_digest": src_digest or source_digest(),
+        "mojo_bin": str(Path(mojo_bin).resolve()) if Path(mojo_bin).exists() else mojo_bin,
+        "target_accelerator": target_accelerator,
+        "defines": compile_defines(cfg),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def cached_binary_path(
+    cfg: RunConfig,
+    mojo_bin: str,
+    target_accelerator: str | None,
+    cache_dir: Path,
+    src_digest: str | None = None,
+) -> Path:
+    key = cache_key(cfg, mojo_bin, target_accelerator, src_digest)
+    return cache_dir / key[:2] / key / "benchmark_runner"
+
+
+def build_cached_binary(
+    cfg: RunConfig,
+    mojo_bin: str,
+    target_accelerator: str | None,
+    cache_dir: Path,
+    timeout_seconds: float,
+    src_digest: str | None = None,
+    force_rebuild: bool = False,
+) -> Path:
+    reason = invalid_reason(cfg)
+    if reason is not None:
+        raise ValueError(f"invalid config: {reason}: {format_config(cfg)}")
+
+    binary = cached_binary_path(cfg, mojo_bin, target_accelerator, cache_dir, src_digest)
+    if binary.exists() and not force_rebuild:
+        return binary
+
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    tmp_binary = binary.with_name(f"{binary.name}.tmp.{os.getpid()}")
+    if tmp_binary.exists():
+        tmp_binary.unlink()
+    proc = subprocess.run(
+        build_binary_command(cfg, mojo_bin, target_accelerator, tmp_binary),
+        cwd=REPO_ROOT,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_seconds if timeout_seconds > 0 else None,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if tmp_binary.exists():
+            tmp_binary.unlink()
+        raise RuntimeError(
+            f"build failed for {format_config(cfg)}\n"
+            f"stdout:\n{proc.stdout}\n\nstderr:\n{proc.stderr}"
+        )
+    os.replace(tmp_binary, binary)
+    binary.chmod(0o755)
+    return binary
+
+
+def progress_bar(iterable, *, total: int, desc: str):
+    if tqdm is None:
+        return iterable
+    return tqdm(iterable, total=total, desc=desc, dynamic_ncols=True)
+
+
+def parse_mean_ms(output: str) -> float:
+    for line in output.splitlines():
+        if line.startswith("TUNE_RESULT="):
+            return float(line.split("=", 1)[1].strip())
+    raise RuntimeError(f"missing TUNE_RESULT in runner output:\n{output}")
+
+
+def run_single_config(
+    cfg: RunConfig,
+    mojo_bin: str,
+    target_accelerator: str | None,
+    timeout_seconds: float,
+    *,
+    use_build_cache: bool = False,
+    build_cache_dir: Path = DEFAULT_BUILD_CACHE_DIR,
+    force_rebuild: bool = False,
+    src_digest: str | None = None,
+    require_cached_binary: bool = False,
+) -> float:
+    reason = invalid_reason(cfg)
+    if reason is not None:
+        raise ValueError(f"invalid config: {reason}: {format_config(cfg)}")
+    if use_build_cache:
+        binary = cached_binary_path(
+            cfg, mojo_bin, target_accelerator, build_cache_dir, src_digest
+        )
+        if require_cached_binary and not binary.exists():
+            raise RuntimeError(f"missing cached binary for {format_config(cfg)}: {binary}")
+        if not binary.exists() or force_rebuild:
+            binary = build_cached_binary(
+                cfg,
+                mojo_bin,
+                target_accelerator,
+                build_cache_dir,
+                timeout_seconds,
+                src_digest=src_digest,
+                force_rebuild=force_rebuild,
+            )
+        cmd = [str(binary)]
+    else:
+        cmd = build_command(cfg, mojo_bin, target_accelerator)
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_seconds if timeout_seconds > 0 else None,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"runner failed for {format_config(cfg)}\n"
+            f"stdout:\n{proc.stdout}\n\nstderr:\n{proc.stderr}"
+        )
+    if cfg.verify:
+        for line in proc.stdout.splitlines():
+            if line and not line.startswith("TUNE_RESULT="):
+                print(f"  {line}")
+    return parse_mean_ms(proc.stdout)
+
+
+def load_tuned_configs(path: Path, verify: bool) -> list[RunConfig]:
+    payload = yaml.safe_load(path.read_text()) or {}
+    defaults = payload.get("defaults", {})
+    return [
+        RunConfig.from_policy_dict(item, defaults, verify=verify)
+        for item in payload.get("configs", [])
+    ]
+
+
+def load_seed_configs(path: Path) -> dict[tuple[int, int, int], tuple[RunConfig, float]]:
+    payload = yaml.safe_load(path.read_text()) or {}
+    defaults = payload.get("defaults", {})
+    seeded: dict[tuple[int, int, int], tuple[RunConfig, float]] = {}
+    for item in payload.get("configs", []):
+        cfg = RunConfig.from_policy_dict(item, defaults, verify=False)
+        seeded[cfg.shape] = (cfg, float(item.get("mean_ms", float("inf"))))
+    return seeded
+
+
+def select_nearest_tuned_config(
+    configs: list[RunConfig],
+    m: int,
+    n: int,
+    k: int,
+    group_size: int | None = None,
+) -> RunConfig | None:
+    candidates = [
+        cfg
+        for cfg in configs
+        if cfg.n == n
+        and cfg.k == k
+        and (group_size is None or cfg.group_size == group_size)
+    ]
+    if not candidates:
+        return None
+    selected = min(candidates, key=lambda cfg: (abs(cfg.m - m), cfg.m > m, cfg.m))
+    return replace(selected, m=m, n=n, k=k)
+
+
+def generic_safe_config(
+    m: int,
+    n: int,
+    k: int,
+    group_size: int,
+    warmup_iters: int = 20,
+    timed_iters: int = 100,
+    verify: bool = False,
+) -> RunConfig:
+    """Conservative W4A16 baseline for untuned shapes.
+
+    This is intended to be correct and broadly launchable, not optimal. It uses
+    the B-only WMMA path because that path is the least shape-specialized of the
+    current winner set and is also supported by the Python CustomOpLibrary
+    experiment.
+    """
+    if group_size == -1:
+        group_size = k
+    if group_size < 16 or k % group_size:
+        raise ValueError(f"unsupported generic W4A16 group_size={group_size} for K={k}")
+
+    if group_size % 64 == 0:
+        bk = 64
+        qv = 8
+    elif group_size % 32 == 0:
+        bk = 32
+        qv = 4
+    elif group_size % 16 == 0:
+        bk = 16
+        qv = 2
+    else:
+        raise ValueError(
+            f"generic W4A16 requires group_size divisible by 16; got {group_size}"
+        )
+
+    return RunConfig(
+        m=m,
+        n=n,
+        k=k,
+        bm=128,
+        bn=64,
+        bk=bk,
+        group_size=group_size,
+        warps_m=4,
+        warps_n=1,
+        ring_producer_warps=2,
+        ring_stages=3,
+        ring_startup_all_warps=True,
+        qpack_k_vector_width=qv,
+        scale_after_group=False,
+        assume_even_n=n % 64 == 0,
+        use_ring_bonly_kernel=True,
+        decode_threads=64,
+        decode_block_k=256,
+        decode_m_rows=1,
+        smem_pad=8,
+        warmup_iters=warmup_iters,
+        timed_iters=timed_iters,
+        verify=verify,
+    )
+
+
+def load_tune_jobs(path: Path) -> list[RunConfig]:
+    payload = yaml.safe_load(path.read_text()) or {}
+    defaults = {
+        "variant": "ring",
+        "n": 5120,
+        "k": 5120,
+        "group": 128,
+        "swizzle": 0,
+        "group_m": 0,
+        "lds_swizzle": False,
+        "startup_all": True,
+        "qpack_load": True,
+        "qv": 2,
+        "bf16_deq": False,
+        "scale_after_group": True,
+        "even_n": False,
+        "decode_threads": 64,
+        "decode_block_k": 256,
+        "decode_rows": 1,
+        "pad": 8,
+        "warmup_iters": 20,
+        "timed_iters": 100,
+        "verify": False,
+        **payload.get("defaults", {}),
+    }
+    keys = (
+        "variant", "bm", "bn", "bk", "group", "warps_m", "warps_n",
+        "prod", "stages", "swizzle", "group_m", "lds_swizzle",
+        "startup_all", "qpack_load", "qv", "bf16_deq", "scale_after_group",
+        "even_n", "decode_threads", "decode_block_k", "decode_rows", "pad",
+    )
+    jobs: list[RunConfig] = []
+    for entry in payload.get("params", []):
+        if "shapes" in entry:
+            shapes = entry["shapes"]
+        elif "shape" in entry:
+            shapes = [entry["shape"]]
+        else:
+            m_values = sweep_values(entry.get("m", defaults.get("m")))
+            n_values = sweep_values(entry.get("n", defaults.get("n")))
+            k_values = sweep_values(entry.get("k", defaults.get("k")))
+            if None in m_values or None in n_values or None in k_values:
+                raise ValueError(f"entry must define m/n/k or shapes: {entry}")
+            shapes = list(itertools.product(m_values, n_values, k_values))
+        spaces = [sweep_values(entry.get(key, defaults.get(key))) for key in keys]
+        for shape in shapes:
+            for values in itertools.product(*spaces):
+                data = dict(zip(keys, values))
+                flags = variant_flags(str(data["variant"]))
+                jobs.append(
+                    RunConfig(
+                        m=int(shape[0]),
+                        n=int(shape[1]),
+                        k=int(shape[2]),
+                        bm=int(data["bm"]),
+                        bn=int(data["bn"]),
+                        bk=int(data["bk"]),
+                        group_size=int(data["group"]),
+                        warps_m=int(data["warps_m"]),
+                        warps_n=int(data["warps_n"]),
+                        ring_producer_warps=int(data["prod"]),
+                        ring_stages=int(data["stages"]),
+                        block_swizzle_scale=int(data["swizzle"]),
+                        group_size_m=int(data["group_m"]),
+                        use_lds_swizzle=bool(data["lds_swizzle"]),
+                        ring_startup_all_warps=bool(data["startup_all"]),
+                        load_b_by_qpack=bool(data["qpack_load"]),
+                        qpack_k_vector_width=int(data["qv"]),
+                        dequant_b_in_bf16=bool(data["bf16_deq"]),
+                        scale_after_group=bool(data["scale_after_group"]),
+                        assume_even_n=bool(data["even_n"]),
+                        **flags,
+                        decode_threads=int(data["decode_threads"]),
+                        decode_block_k=int(data["decode_block_k"]),
+                        decode_m_rows=int(data["decode_rows"]),
+                        smem_pad=int(data["pad"]),
+                        warmup_iters=int(entry.get("warmup_iters", defaults.get("warmup_iters", 20))),
+                        timed_iters=int(entry.get("timed_iters", defaults.get("timed_iters", 100))),
+                        verify=bool(entry.get("verify", defaults.get("verify", False))),
+                    )
+                )
+    return jobs
+
+
+def prebuild_configs(
+    configs: list[RunConfig],
+    *,
+    mojo_bin: str,
+    target_accelerator: str | None,
+    build_cache_dir: Path,
+    timeout_seconds: float,
+    build_jobs: int,
+    force_rebuild: bool,
+) -> set[RunConfig]:
+    src = source_digest()
+    valid: list[RunConfig] = []
+    failed: set[RunConfig] = set()
+    seen: set[str] = set()
+    skipped_invalid = 0
+    for cfg in configs:
+        reason = invalid_reason(cfg)
+        if reason is not None:
+            skipped_invalid += 1
+            continue
+        key = cache_key(cfg, mojo_bin, target_accelerator, src)
+        if key in seen:
+            continue
+        seen.add(key)
+        valid.append(cfg)
+
+    if not valid:
+        print(f"[{timestamp()}] build cache: no valid configs to build")
+        return failed
+
+    hits = 0
+    misses: list[RunConfig] = []
+    for cfg in valid:
+        binary = cached_binary_path(cfg, mojo_bin, target_accelerator, build_cache_dir, src)
+        if binary.exists() and not force_rebuild:
+            hits += 1
+        else:
+            misses.append(cfg)
+
+    print(
+        f"[{timestamp()}] build cache: valid={len(valid)} hits={hits} "
+        f"misses={len(misses)} invalid={skipped_invalid} jobs={build_jobs}"
+    )
+    if not misses:
+        return failed
+
+    started = time.time()
+    max_workers = max(1, build_jobs)
+
+    def build_one(cfg: RunConfig) -> tuple[RunConfig, Path | None, str | None]:
+        try:
+            path = build_cached_binary(
+                cfg,
+                mojo_bin,
+                target_accelerator,
+                build_cache_dir,
+                timeout_seconds,
+                src_digest=src,
+                force_rebuild=force_rebuild,
+            )
+            return cfg, path, None
+        except Exception as exc:  # noqa: BLE001
+            return cfg, None, str(exc)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(build_one, cfg) for cfg in misses]
+        for fut in progress_bar(
+            concurrent.futures.as_completed(futures),
+            total=len(futures),
+            desc="build",
+        ):
+            cfg, _, error = fut.result()
+            if error is not None:
+                failed.add(cfg)
+                print(f"[{timestamp()}] build failed {format_config(cfg)} reason={error}")
+
+    elapsed = time.time() - started
+    print(
+        f"[{timestamp()}] build cache: built={len(misses) - len(failed)} "
+        f"failed={len(failed)} elapsed_s={elapsed:.1f}"
+    )
+    return failed
+
+
+def compact_policy_defaults(configs: list[RunConfig]) -> dict[str, Any]:
+    candidates = {
+        "n": lambda cfg: cfg.n,
+        "k": lambda cfg: cfg.k,
+        "group": lambda cfg: cfg.group_size,
+        "swizzle": lambda cfg: cfg.block_swizzle_scale,
+        "group_m": lambda cfg: cfg.group_size_m,
+        "lds_swizzle": lambda cfg: cfg.use_lds_swizzle,
+        "qpack_load": lambda cfg: cfg.load_b_by_qpack,
+        "bf16_deq": lambda cfg: cfg.dequant_b_in_bf16,
+        "even_n": lambda cfg: cfg.assume_even_n,
+        "pad": lambda cfg: cfg.smem_pad,
+        "warmup_iters": lambda cfg: cfg.warmup_iters,
+        "timed_iters": lambda cfg: cfg.timed_iters,
+    }
+    defaults: dict[str, Any] = {}
+    for key, getter in candidates.items():
+        values = [getter(cfg) for cfg in configs]
+        if values and all(value == values[0] for value in values):
+            defaults[key] = values[0]
+    return defaults
+
+
+def write_tuned(path: Path, source: Path, best: dict[tuple[int, int, int], tuple[RunConfig, float]]) -> None:
+    rows = [item for _, item in sorted(best.items())]
+    defaults = compact_policy_defaults([cfg for cfg, _ in rows])
+    payload = {
+        "metadata": {
+            "source": str(source.resolve()),
+            "schema": "w4a16-policy-v2",
+            "variants": VARIANT_DESCRIPTIONS,
+        },
+        "defaults": defaults,
+        "configs": [cfg.to_policy_dict(ms, defaults) for cfg, ms in rows],
+    }
+    path.write_text(dump_policy_yaml(payload))
+
+
+def tune(args: argparse.Namespace) -> int:
+    jobs = load_tune_jobs(args.configs)
+    use_cache = args.use_build_cache or args.build_only or args.run_only
+    failed_builds: set[RunConfig] = set()
+    src = source_digest() if use_cache else None
+    if use_cache:
+        if args.run_only:
+            print(f"[{timestamp()}] run-only: using cached binaries from {args.build_cache_dir}")
+        else:
+            failed_builds = prebuild_configs(
+                jobs,
+                mojo_bin=args.mojo_bin,
+                target_accelerator=args.target_accelerator,
+                build_cache_dir=args.build_cache_dir,
+                timeout_seconds=args.timeout_seconds,
+                build_jobs=args.build_jobs,
+                force_rebuild=args.force_rebuild,
+            )
+        if args.build_only:
+            return 1 if failed_builds else 0
+
+    best: dict[tuple[int, int, int], tuple[RunConfig, float]] = {}
+    if args.seed_tuned_config is not None:
+        best.update(load_seed_configs(args.seed_tuned_config))
+        if best:
+            write_tuned(args.output, args.configs, best)
+            print(
+                f"[{timestamp()}] seeded {len(best)} configs from "
+                f"{args.seed_tuned_config}"
+            )
+    run_started = time.time()
+    total_jobs = len(jobs)
+    for cfg in progress_bar(jobs, total=total_jobs, desc="run"):
+        reason = invalid_reason(cfg)
+        if reason is not None:
+            print(f"[{timestamp()}] skip invalid {format_config(cfg)} reason={reason}")
+            continue
+        if cfg in failed_builds:
+            print(f"[{timestamp()}] skip build-failed {format_config(cfg)}")
+            continue
+        started = time.time()
+        try:
+            mean_ms = run_single_config(
+                cfg,
+                args.mojo_bin,
+                args.target_accelerator,
+                args.timeout_seconds,
+                use_build_cache=use_cache,
+                build_cache_dir=args.build_cache_dir,
+                force_rebuild=False,
+                src_digest=src,
+                require_cached_binary=args.run_only,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{timestamp()}] failed {format_config(cfg)} reason={exc}")
+            continue
+        elapsed = time.time() - started
+        print(f"[{timestamp()}] candidate {format_config(cfg)} elapsed_s={elapsed:.1f} mean_ms={mean_ms}")
+        prev = best.get(cfg.shape)
+        if prev is None or mean_ms < prev[1]:
+            best[cfg.shape] = (cfg, mean_ms)
+            write_tuned(args.output, args.configs, best)
+    write_tuned(args.output, args.configs, best)
+    print(
+        f"wrote {args.output} with {len(best)} configs "
+        f"elapsed_s={time.time() - run_started:.1f}"
+    )
+    return 0 if best else 1
+
+
+def replay(args: argparse.Namespace) -> int:
+    configs = load_tuned_configs(args.tuned_config, verify=args.verify)
+    use_cache = args.use_build_cache or args.build_only or args.run_only
+    failed_builds: set[RunConfig] = set()
+    src = source_digest() if use_cache else None
+    if use_cache:
+        if args.run_only:
+            print(f"[{timestamp()}] run-only: using cached binaries from {args.build_cache_dir}")
+        else:
+            failed_builds = prebuild_configs(
+                configs,
+                mojo_bin=args.mojo_bin,
+                target_accelerator=args.target_accelerator,
+                build_cache_dir=args.build_cache_dir,
+                timeout_seconds=args.timeout_seconds,
+                build_jobs=args.build_jobs,
+                force_rebuild=args.force_rebuild,
+            )
+        if args.build_only:
+            return 1 if failed_builds else 0
+
+    run_started = time.time()
+    for cfg in progress_bar(configs, total=len(configs), desc="run"):
+        if cfg in failed_builds:
+            print(f"[{timestamp()}] skip build-failed {format_config(cfg)}")
+            continue
+        started = time.time()
+        mean_ms = run_single_config(
+            cfg,
+            args.mojo_bin,
+            args.target_accelerator,
+            args.timeout_seconds,
+            use_build_cache=use_cache,
+            build_cache_dir=args.build_cache_dir,
+            force_rebuild=False,
+            src_digest=src,
+            require_cached_binary=args.run_only,
+        )
+        elapsed = time.time() - started
+        print(f"[{timestamp()}] tuned {format_config(cfg)} elapsed_s={elapsed:.1f} mean_ms={mean_ms}")
+    print(f"[{timestamp()}] replay elapsed_s={time.time() - run_started:.1f}")
+    return 0
+
+
+def current(args: argparse.Namespace) -> int:
+    cfg = RunConfig(
+        m=args.m, n=args.n, k=args.k,
+        bm=args.bm, bn=args.bn, bk=args.bk,
+        group_size=args.group_size,
+        warps_m=args.warps_m, warps_n=args.warps_n,
+        ring_producer_warps=args.ring_producer_warps,
+        ring_stages=args.ring_stages,
+        block_swizzle_scale=args.block_swizzle_scale,
+        group_size_m=args.group_size_m,
+        use_lds_swizzle=bool(args.use_lds_swizzle),
+        ring_startup_all_warps=bool(args.ring_startup_all_warps),
+        load_b_by_qpack=bool(args.load_b_by_qpack),
+        qpack_k_vector_width=args.qpack_k_vector_width,
+        dequant_b_in_bf16=bool(args.dequant_b_in_bf16),
+        scale_after_group=bool(args.scale_after_group),
+        assume_even_n=bool(args.assume_even_n),
+        use_decode_kernel=bool(args.use_decode_kernel),
+        use_splitk_decode_kernel=bool(args.use_splitk_decode_kernel),
+        use_kpacked_decode_kernel=bool(args.use_kpacked_decode_kernel),
+        use_kpacked_dot2=bool(args.use_kpacked_dot2),
+        use_wmma16_kernel=bool(args.use_wmma16_kernel),
+        use_ring_bonly_kernel=bool(args.use_ring_bonly_kernel),
+        use_ring_bonly_sync_kernel=bool(args.use_ring_bonly_sync_kernel),
+        decode_threads=args.decode_threads,
+        decode_block_k=args.decode_block_k,
+        decode_m_rows=args.decode_m_rows,
+        smem_pad=args.smem_pad,
+        warmup_iters=args.warmup_iters,
+        timed_iters=args.timed_iters,
+        verify=args.verify,
+    )
+    use_cache = args.use_build_cache or args.build_only or args.run_only
+    src = source_digest() if use_cache else None
+    if use_cache and not args.run_only:
+        failed = prebuild_configs(
+            [cfg],
+            mojo_bin=args.mojo_bin,
+            target_accelerator=args.target_accelerator,
+            build_cache_dir=args.build_cache_dir,
+            timeout_seconds=args.timeout_seconds,
+            build_jobs=args.build_jobs,
+            force_rebuild=args.force_rebuild,
+        )
+        if failed:
+            return 1
+    if args.build_only:
+        return 0
+    mean_ms = run_single_config(
+        cfg,
+        args.mojo_bin,
+        args.target_accelerator,
+        args.timeout_seconds,
+        use_build_cache=use_cache,
+        build_cache_dir=args.build_cache_dir,
+        force_rebuild=False,
+        src_digest=src,
+        require_cached_binary=args.run_only,
+    )
+    print(f"[{timestamp()}] current {format_config(cfg)} mean_ms={mean_ms}")
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Tune and benchmark Mojo W4A16 GEMM.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tune", action="store_true")
+    mode.add_argument("--tuned-config", type=Path)
+    parser.add_argument(
+        "--configs",
+        type=Path,
+        default=KERNEL_DIR / "tuning_sweep.yaml",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=KERNEL_DIR / "tuned_configs.yaml",
+    )
+    parser.add_argument(
+        "--seed-tuned-config",
+        type=Path,
+        help="Preload an existing tuned policy into the output before sweeping new jobs.",
+    )
+    parser.add_argument("--mojo-bin", default=DEFAULT_MOJO)
+    parser.add_argument("--target-accelerator", default="gfx1151")
+    parser.add_argument("--timeout-seconds", type=float, default=300.0)
+    parser.add_argument(
+        "--use-build-cache",
+        action="store_true",
+        help="Compile configs with mojo build and run cached binaries.",
+    )
+    parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Compile cache misses and exit without benchmarking.",
+    )
+    parser.add_argument(
+        "--run-only",
+        action="store_true",
+        help="Run only already cached binaries; fail if a binary is missing.",
+    )
+    parser.add_argument(
+        "--build-cache-dir",
+        type=Path,
+        default=DEFAULT_BUILD_CACHE_DIR,
+        help="Directory for cached benchmark_runner binaries.",
+    )
+    parser.add_argument(
+        "--build-jobs",
+        type=int,
+        default=max(1, min(8, (os.cpu_count() or 1) // 2 or 1)),
+        help="Parallel mojo build jobs for cache misses.",
+    )
+    parser.add_argument(
+        "--force-rebuild",
+        action="store_true",
+        help="Rebuild cached binaries even when cache entries already exist.",
+    )
+    parser.add_argument(
+        "--clear-build-cache",
+        action="store_true",
+        help="Delete the build cache directory before doing anything else.",
+    )
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--m", type=int, default=12)
+    parser.add_argument("--n", type=int, default=5120)
+    parser.add_argument("--k", type=int, default=5120)
+    parser.add_argument("--bm", type=int, default=16)
+    parser.add_argument("--bn", type=int, default=32)
+    parser.add_argument("--bk", type=int, default=32)
+    parser.add_argument("--group-size", type=int, default=128)
+    parser.add_argument("--warps-m", type=int, default=1)
+    parser.add_argument("--warps-n", type=int, default=1)
+    parser.add_argument("--ring-producer-warps", type=int, default=2)
+    parser.add_argument("--num-stages", "--ring-stages", dest="ring_stages", type=int, default=2)
+    parser.add_argument("--block-swizzle-scale", type=int, default=0)
+    parser.add_argument("--group-size-m", type=int, default=0)
+    parser.add_argument("--use-lds-swizzle", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--ring-startup-all-warps", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--load-b-by-qpack", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--qpack-k-vector-width", type=int, default=2)
+    parser.add_argument("--dequant-b-in-bf16", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--scale-after-group", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--assume-even-n", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use-decode-kernel", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use-splitk-decode-kernel", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use-kpacked-decode-kernel", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use-kpacked-dot2", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use-wmma16-kernel", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use-ring-bonly-kernel", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use-ring-bonly-sync-kernel", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--decode-threads", type=int, default=64)
+    parser.add_argument("--decode-block-k", type=int, default=256)
+    parser.add_argument("--decode-m-rows", type=int, default=1)
+    parser.add_argument("--smem-pad", type=int, default=8)
+    parser.add_argument("--warmup-iters", type=int, default=20)
+    parser.add_argument("--timed-iters", type=int, default=100)
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.build_only and args.run_only:
+        raise SystemExit("--build-only and --run-only are mutually exclusive")
+    if args.build_jobs < 1:
+        raise SystemExit("--build-jobs must be >= 1")
+    if args.clear_build_cache and args.build_cache_dir.exists():
+        shutil.rmtree(args.build_cache_dir)
+        print(f"[{timestamp()}] cleared build cache {args.build_cache_dir}")
+    if args.tune:
+        return tune(args)
+    if args.tuned_config:
+        return replay(args)
+    return current(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
