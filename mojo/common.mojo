@@ -5,7 +5,7 @@ from std.testing import assert_almost_equal
 
 from layout.tile_layout import row_major
 
-from config_defaults import (
+from mojo.config_defaults import (
     DEFAULT_ASSUME_EVEN_K,
     DEFAULT_ASSUME_EVEN_MN,
     DEFAULT_ASSUME_EVEN_N,
@@ -14,12 +14,13 @@ from config_defaults import (
     DEFAULT_BLOCK_SWIZZLE_SCALE,
     DEFAULT_BM,
     DEFAULT_BN,
-    DEFAULT_DECODE_BLOCK_K,
-    DEFAULT_DECODE_M_ROWS,
-    DEFAULT_DECODE_THREADS,
+    DEFAULT_SPLITK_BLOCK_K,
+    DEFAULT_SPLITK_ROWS_PER_CTA,
+    DEFAULT_SPLITK_THREADS,
     DEFAULT_DEQUANT_B_IN_BF16,
     DEFAULT_GROUP_SIZE,
     DEFAULT_GROUP_SIZE_M,
+    DEFAULT_KERNEL_VARIANT,
     DEFAULT_LOAD_B_BY_QPACK,
     DEFAULT_MAX_K,
     DEFAULT_MAX_M,
@@ -30,14 +31,7 @@ from config_defaults import (
     DEFAULT_RING_PRODUCER_WARPS,
     DEFAULT_SCALE_AFTER_GROUP,
     DEFAULT_SMEM_PAD,
-    DEFAULT_USE_DECODE_KERNEL,
-    DEFAULT_USE_KPACKED_DECODE_KERNEL,
-    DEFAULT_USE_KPACKED_DOT2,
     DEFAULT_USE_LDS_SWIZZLE,
-    DEFAULT_USE_RING_BONLY_KERNEL,
-    DEFAULT_USE_RING_BONLY_SYNC_KERNEL,
-    DEFAULT_USE_SPLITK_DECODE_KERNEL,
-    DEFAULT_USE_WMMA16_KERNEL,
     DEFAULT_USE_FP16,
     DEFAULT_WARMUP_ITERS,
     DEFAULT_WARPS_M,
@@ -164,55 +158,34 @@ comptime ASSUME_EVEN_N = (
         "ASSUME_EVEN_N"
     ]() else DEFAULT_ASSUME_EVEN_N
 )
-comptime USE_DECODE_KERNEL = (
-    get_defined_bool["USE_DECODE_KERNEL", False]() if is_defined[
-        "USE_DECODE_KERNEL"
-    ]() else DEFAULT_USE_DECODE_KERNEL
-)
-comptime USE_SPLITK_DECODE_KERNEL = (
-    get_defined_bool["USE_SPLITK_DECODE_KERNEL", False]() if is_defined[
-        "USE_SPLITK_DECODE_KERNEL"
-    ]() else DEFAULT_USE_SPLITK_DECODE_KERNEL
-)
-comptime USE_KPACKED_DECODE_KERNEL = (
-    get_defined_bool["USE_KPACKED_DECODE_KERNEL", False]() if is_defined[
-        "USE_KPACKED_DECODE_KERNEL"
-    ]() else DEFAULT_USE_KPACKED_DECODE_KERNEL
-)
-comptime USE_KPACKED_DOT2 = (
+comptime KERNEL_VARIANT = DEFAULT_KERNEL_VARIANT
+comptime KERNEL_USES_FDOT2 = (
     get_defined_bool["USE_KPACKED_DOT2", False]() if is_defined[
         "USE_KPACKED_DOT2"
-    ]() else DEFAULT_USE_KPACKED_DOT2
+    ]() else KERNEL_VARIANT == "kpacked_dot2"
 )
-comptime USE_WMMA16_KERNEL = (
-    get_defined_bool["USE_WMMA16_KERNEL", False]() if is_defined[
-        "USE_WMMA16_KERNEL"
-    ]() else DEFAULT_USE_WMMA16_KERNEL
+comptime USE_BENCH_PARTIAL = (
+    get_defined_bool["USE_BENCH_PARTIAL", False]() if is_defined[
+        "USE_BENCH_PARTIAL"
+    ]() else False
 )
-comptime USE_RING_BONLY_KERNEL = (
-    get_defined_bool["USE_RING_BONLY_KERNEL", False]() if is_defined[
-        "USE_RING_BONLY_KERNEL"
-    ]() else DEFAULT_USE_RING_BONLY_KERNEL
+comptime KERNEL_NEEDS_PARTIAL = (
+    USE_BENCH_PARTIAL or KERNEL_VARIANT == "kpacked_dot2" or KERNEL_VARIANT == "wmma16"
 )
-comptime USE_RING_BONLY_SYNC_KERNEL = (
-    get_defined_bool["USE_RING_BONLY_SYNC_KERNEL", False]() if is_defined[
-        "USE_RING_BONLY_SYNC_KERNEL"
-    ]() else DEFAULT_USE_RING_BONLY_SYNC_KERNEL
+comptime SPLITK_THREADS = (
+    get_defined_int["SPLITK_THREADS"]() if is_defined[
+        "SPLITK_THREADS"
+    ]() else DEFAULT_SPLITK_THREADS
 )
-comptime DECODE_THREADS = (
-    get_defined_int["DECODE_THREADS"]() if is_defined[
-        "DECODE_THREADS"
-    ]() else DEFAULT_DECODE_THREADS
+comptime SPLITK_BLOCK_K = (
+    get_defined_int["SPLITK_BLOCK_K"]() if is_defined[
+        "SPLITK_BLOCK_K"
+    ]() else DEFAULT_SPLITK_BLOCK_K
 )
-comptime DECODE_BLOCK_K = (
-    get_defined_int["DECODE_BLOCK_K"]() if is_defined[
-        "DECODE_BLOCK_K"
-    ]() else DEFAULT_DECODE_BLOCK_K
-)
-comptime DECODE_M_ROWS = (
-    get_defined_int["DECODE_M_ROWS"]() if is_defined[
-        "DECODE_M_ROWS"
-    ]() else DEFAULT_DECODE_M_ROWS
+comptime SPLITK_ROWS_PER_CTA = (
+    get_defined_int["SPLITK_ROWS_PER_CTA"]() if is_defined[
+        "SPLITK_ROWS_PER_CTA"
+    ]() else DEFAULT_SPLITK_ROWS_PER_CTA
 )
 comptime WARPS_M = (
     get_defined_int["WARPS_M"]() if is_defined["WARPS_M"]() else DEFAULT_WARPS_M
@@ -229,13 +202,13 @@ comptime dtype_acc = DType.float32
 comptime dtype_out = DType.float16 if USE_FP16 else DType.bfloat16
 comptime dtype_q = DType.int32
 
-comptime DECODE_SPLITS = (MAX_K + DECODE_BLOCK_K - 1) // DECODE_BLOCK_K
+comptime SPLITK_PARTITIONS = (MAX_K + SPLITK_BLOCK_K - 1) // SPLITK_BLOCK_K
 comptime a_layout = row_major[MAX_M, MAX_K]()
 comptime qweight_layout = row_major[MAX_K, MAX_N // 8]()
 comptime qweight_kpacked_layout = row_major[MAX_K // 8, MAX_N]()
 comptime qzeros_layout = row_major[MAX_K // GROUP_SIZE, MAX_N // 8]()
 comptime scales_layout = row_major[MAX_K // GROUP_SIZE, MAX_N]()
-comptime partial_layout = row_major[DECODE_SPLITS, MAX_M, MAX_N]()
+comptime partial_layout = row_major[SPLITK_PARTITIONS, MAX_M, MAX_N]()
 comptime c_layout = row_major[MAX_M, MAX_N]()
 comptime ALayout = type_of(a_layout)
 comptime QWeightLayout = type_of(qweight_layout)
@@ -306,9 +279,9 @@ def alloc_prob(ctx: DeviceContext) raises -> Prob:
     comptime assert MAX_K % GROUP_SIZE == 0
     comptime assert BK <= GROUP_SIZE
     comptime assert GROUP_SIZE % BK == 0
-    comptime assert DECODE_BLOCK_K > 0
-    comptime assert DECODE_BLOCK_K % 2 == 0
-    comptime assert DECODE_M_ROWS > 0
+    comptime assert SPLITK_BLOCK_K > 0
+    comptime assert SPLITK_BLOCK_K % 2 == 0
+    comptime assert SPLITK_ROWS_PER_CTA > 0
     comptime assert MAX_K % 8 == 0
 
     var a = ctx.enqueue_create_buffer[dtype_in](MAX_M * MAX_K)
@@ -322,14 +295,9 @@ def alloc_prob(ctx: DeviceContext) raises -> Prob:
     var scales = ctx.enqueue_create_buffer[dtype_in](
         (MAX_K // GROUP_SIZE) * MAX_N
     )
-    comptime NEED_PARTIAL = (
-        USE_SPLITK_DECODE_KERNEL
-        or USE_KPACKED_DECODE_KERNEL
-        or USE_WMMA16_KERNEL
-    )
     var partial_count = 1
-    comptime if NEED_PARTIAL:
-        partial_count = DECODE_SPLITS * MAX_M * MAX_N
+    comptime if KERNEL_NEEDS_PARTIAL:
+        partial_count = SPLITK_PARTITIONS * MAX_M * MAX_N
     var partial = ctx.enqueue_create_buffer[dtype_acc](partial_count)
     var c = ctx.enqueue_create_buffer[dtype_out](MAX_M * MAX_N)
 

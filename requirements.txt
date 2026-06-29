@@ -1,0 +1,6 @@
+# Avoid the `modular` meta-package here; it pulls model-serving extras that are
+# not needed by the standalone kernel runner.
+--pre
+--extra-index-url https://whl.modular.com/nightly/simple/
+max==26.4.0.dev2026060706
+mojo==1.0.0b2.dev2026060706

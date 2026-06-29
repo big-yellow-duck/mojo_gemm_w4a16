@@ -3,7 +3,7 @@ from std.gpu import lane_id
 from std.gpu.memory import AddressSpace
 from std.sys._assembly import inlined_assembly
 
-from common import dtype_in
+from mojo.common import dtype_in
 
 
 @always_inline

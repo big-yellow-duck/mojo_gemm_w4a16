@@ -7,7 +7,7 @@ from std.time import perf_counter_ns
 
 from layout import TileTensor
 
-from common import (
+from mojo.common import (
     ALayout,
     BENCH_ITERS,
     BK,
@@ -15,9 +15,6 @@ from common import (
     BN,
     CLayout,
     COMPUTE_WARPS,
-    DECODE_BLOCK_K,
-    DECODE_M_ROWS,
-    DECODE_THREADS,
     GROUP_SIZE,
     MAX_K,
     MAX_M,
@@ -29,6 +26,9 @@ from common import (
     QWeightKPackedLayout,
     QWeightLayout,
     ScalesLayout,
+    SPLITK_BLOCK_K,
+    SPLITK_ROWS_PER_CTA,
+    SPLITK_THREADS,
     WARMUP_ITERS,
     a_layout,
     alloc_prob,
@@ -42,25 +42,31 @@ from common import (
     qweight_kpacked_layout,
     qweight_layout,
     scales_layout,
-    USE_DECODE_KERNEL,
-    USE_KPACKED_DECODE_KERNEL,
-    USE_RING_BONLY_KERNEL,
-    USE_RING_BONLY_SYNC_KERNEL,
-    USE_SPLITK_DECODE_KERNEL,
-    USE_WMMA16_KERNEL,
     validate_output,
 )
-from kernel import (
-    gemm_w4a16_decode_kernel,
-    gemm_w4a16_decode_kpacked_reduce_kernel,
-    gemm_w4a16_decode_kpacked_splitk_kernel,
-    gemm_w4a16_decode_reduce_kernel,
-    gemm_w4a16_decode_splitk_kernel,
-    gemm_w4a16_kernel,
-    gemm_w4a16_ring_bonly_kernel,
-    gemm_w4a16_ring_bonly_sync_kernel,
-    gemm_w4a16_wmma16_splitk_kernel,
+from mojo.kernels.b_staged_sync import gemm_w4a16_b_staged_sync_kernel
+from mojo.kernels.kpacked_dot2_splitk import gemm_w4a16_kpacked_dot2_splitk_kernel
+from mojo.kernels.kpacked_wmma16_splitk import gemm_w4a16_kpacked_wmma16_splitk_kernel
+from mojo.kernels.ring_ab_staged import gemm_w4a16_ring_ab_staged_kernel
+from mojo.kernels.ring_b_staged import gemm_w4a16_ring_b_staged_kernel
+from mojo.splitk_reduce import (
+    gemm_w4a16_kpacked_splitk_reduce_kernel,
 )
+
+
+comptime USE_KPACKED_DECODE_KERNEL = get_defined_bool[
+    "USE_KPACKED_DECODE_KERNEL", False
+]()
+comptime USE_RING_BONLY_KERNEL = get_defined_bool["USE_RING_BONLY_KERNEL", False]()
+comptime USE_RING_BONLY_SYNC_KERNEL = get_defined_bool[
+    "USE_RING_BONLY_SYNC_KERNEL", False
+]()
+comptime USE_WMMA16_KERNEL = get_defined_bool["USE_WMMA16_KERNEL", False]()
+comptime USE_SPLITK_DECODE_KERNEL = False
+comptime USE_DECODE_KERNEL = False
+comptime DECODE_THREADS = SPLITK_THREADS
+comptime DECODE_BLOCK_K = SPLITK_BLOCK_K
+comptime DECODE_M_ROWS = SPLITK_ROWS_PER_CTA
 
 
 def run_case(
@@ -99,7 +105,7 @@ def run_case(
     ctx.synchronize()
     var mean_ms: Float64
     comptime if USE_RING_BONLY_KERNEL:
-        comptime kernel = gemm_w4a16_ring_bonly_kernel[
+        comptime kernel = gemm_w4a16_ring_b_staged_kernel[
             ALayout,
             QWeightLayout,
             QZerosLayout,
@@ -144,7 +150,7 @@ def run_case(
         ctx.synchronize()
         mean_ms = Float64(perf_counter_ns() - t0) / Float64(BENCH_ITERS) / 1e6
     elif USE_RING_BONLY_SYNC_KERNEL:
-        comptime kernel = gemm_w4a16_ring_bonly_sync_kernel[
+        comptime kernel = gemm_w4a16_b_staged_sync_kernel[
             ALayout,
             QWeightLayout,
             QZerosLayout,
@@ -189,10 +195,10 @@ def run_case(
         ctx.synchronize()
         mean_ms = Float64(perf_counter_ns() - t0) / Float64(BENCH_ITERS) / 1e6
     elif USE_WMMA16_KERNEL:
-        comptime split_kernel = gemm_w4a16_wmma16_splitk_kernel[
-            ALayout, QWeightKPackedLayout, ScalesLayout, PartialLayout
+        comptime split_kernel = gemm_w4a16_kpacked_wmma16_splitk_kernel[
+            ALayout, QWeightKPackedLayout, QZerosLayout, ScalesLayout, PartialLayout
         ]
-        comptime reduce_kernel = gemm_w4a16_decode_kpacked_reduce_kernel[
+        comptime reduce_kernel = gemm_w4a16_kpacked_splitk_reduce_kernel[
             PartialLayout, CLayout
         ]
         for _ in range(WARMUP_ITERS):
@@ -200,6 +206,7 @@ def run_case(
                 partial_tt,
                 a_tt,
                 qweight_kpacked_tt,
+                qzeros_tt,
                 scales_tt,
                 m,
                 n,
@@ -207,7 +214,7 @@ def run_case(
                 grid_dim=(
                     ceildiv(n, 16),
                     ceildiv(m, 16),
-                    ceildiv(k, DECODE_BLOCK_K),
+                    ceildiv(k, SPLITK_BLOCK_K),
                 ),
                 block_dim=(32, 1),
             )
@@ -233,6 +240,7 @@ def run_case(
                 partial_tt,
                 a_tt,
                 qweight_kpacked_tt,
+                qzeros_tt,
                 scales_tt,
                 m,
                 n,
@@ -240,7 +248,7 @@ def run_case(
                 grid_dim=(
                     ceildiv(n, 16),
                     ceildiv(m, 16),
-                    ceildiv(k, DECODE_BLOCK_K),
+                    ceildiv(k, SPLITK_BLOCK_K),
                 ),
                 block_dim=(32, 1),
             )
@@ -259,10 +267,10 @@ def run_case(
         ctx.synchronize()
         mean_ms = Float64(perf_counter_ns() - t0) / Float64(BENCH_ITERS) / 1e6
     elif USE_KPACKED_DECODE_KERNEL:
-        comptime split_kernel = gemm_w4a16_decode_kpacked_splitk_kernel[
-            ALayout, QWeightKPackedLayout, ScalesLayout, PartialLayout
+        comptime split_kernel = gemm_w4a16_kpacked_dot2_splitk_kernel[
+            ALayout, QWeightKPackedLayout, QZerosLayout, ScalesLayout, PartialLayout
         ]
-        comptime reduce_kernel = gemm_w4a16_decode_kpacked_reduce_kernel[
+        comptime reduce_kernel = gemm_w4a16_kpacked_splitk_reduce_kernel[
             PartialLayout, CLayout
         ]
         for _ in range(WARMUP_ITERS):
@@ -270,16 +278,17 @@ def run_case(
                 partial_tt,
                 a_tt,
                 qweight_kpacked_tt,
+                qzeros_tt,
                 scales_tt,
                 m,
                 n,
                 k,
                 grid_dim=(
-                    ceildiv(ceildiv(n, 4), DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
-                    ceildiv(k, DECODE_BLOCK_K),
+                    ceildiv(ceildiv(n, 4), SPLITK_THREADS),
+                    ceildiv(m, SPLITK_ROWS_PER_CTA),
+                    ceildiv(k, SPLITK_BLOCK_K),
                 ),
-                block_dim=(DECODE_THREADS, 1),
+                block_dim=(SPLITK_THREADS, 1),
             )
             ctx.enqueue_function[reduce_kernel, reduce_kernel](
                 c_tt,
@@ -288,10 +297,10 @@ def run_case(
                 n,
                 k,
                 grid_dim=(
-                    ceildiv(ceildiv(n, 4), DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
+                    ceildiv(ceildiv(n, 4), SPLITK_THREADS),
+                    ceildiv(m, SPLITK_ROWS_PER_CTA),
                 ),
-                block_dim=(DECODE_THREADS, 1),
+                block_dim=(SPLITK_THREADS, 1),
             )
         ctx.synchronize()
         prob.c.enqueue_fill(0)
@@ -303,16 +312,17 @@ def run_case(
                 partial_tt,
                 a_tt,
                 qweight_kpacked_tt,
+                qzeros_tt,
                 scales_tt,
                 m,
                 n,
                 k,
                 grid_dim=(
-                    ceildiv(ceildiv(n, 4), DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
-                    ceildiv(k, DECODE_BLOCK_K),
+                    ceildiv(ceildiv(n, 4), SPLITK_THREADS),
+                    ceildiv(m, SPLITK_ROWS_PER_CTA),
+                    ceildiv(k, SPLITK_BLOCK_K),
                 ),
-                block_dim=(DECODE_THREADS, 1),
+                block_dim=(SPLITK_THREADS, 1),
             )
             ctx.enqueue_function[reduce_kernel, reduce_kernel](
                 c_tt,
@@ -321,120 +331,15 @@ def run_case(
                 n,
                 k,
                 grid_dim=(
-                    ceildiv(ceildiv(n, 4), DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
+                    ceildiv(ceildiv(n, 4), SPLITK_THREADS),
+                    ceildiv(m, SPLITK_ROWS_PER_CTA),
                 ),
-                block_dim=(DECODE_THREADS, 1),
-            )
-        ctx.synchronize()
-        mean_ms = Float64(perf_counter_ns() - t0) / Float64(BENCH_ITERS) / 1e6
-    elif USE_SPLITK_DECODE_KERNEL:
-        comptime split_kernel = gemm_w4a16_decode_splitk_kernel[
-            ALayout, QWeightLayout, ScalesLayout, PartialLayout
-        ]
-        comptime reduce_kernel = gemm_w4a16_decode_reduce_kernel[
-            PartialLayout, CLayout
-        ]
-        for _ in range(WARMUP_ITERS):
-            ctx.enqueue_function[split_kernel, split_kernel](
-                partial_tt,
-                a_tt,
-                qweight_tt,
-                scales_tt,
-                m,
-                n,
-                k,
-                grid_dim=(
-                    ceildiv(n // 8, DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
-                    ceildiv(k, DECODE_BLOCK_K),
-                ),
-                block_dim=(DECODE_THREADS, 1),
-            )
-            ctx.enqueue_function[reduce_kernel, reduce_kernel](
-                c_tt,
-                partial_read_tt,
-                m,
-                n,
-                k,
-                grid_dim=(
-                    ceildiv(n // 8, DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
-                ),
-                block_dim=(DECODE_THREADS, 1),
-            )
-        ctx.synchronize()
-        prob.c.enqueue_fill(0)
-        ctx.synchronize()
-
-        var t0 = perf_counter_ns()
-        for _ in range(BENCH_ITERS):
-            ctx.enqueue_function[split_kernel, split_kernel](
-                partial_tt,
-                a_tt,
-                qweight_tt,
-                scales_tt,
-                m,
-                n,
-                k,
-                grid_dim=(
-                    ceildiv(n // 8, DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
-                    ceildiv(k, DECODE_BLOCK_K),
-                ),
-                block_dim=(DECODE_THREADS, 1),
-            )
-            ctx.enqueue_function[reduce_kernel, reduce_kernel](
-                c_tt,
-                partial_read_tt,
-                m,
-                n,
-                k,
-                grid_dim=(
-                    ceildiv(n // 8, DECODE_THREADS),
-                    ceildiv(m, DECODE_M_ROWS),
-                ),
-                block_dim=(DECODE_THREADS, 1),
-            )
-        ctx.synchronize()
-        mean_ms = Float64(perf_counter_ns() - t0) / Float64(BENCH_ITERS) / 1e6
-    elif USE_DECODE_KERNEL:
-        comptime decode_kernel = gemm_w4a16_decode_kernel[
-            ALayout, QWeightLayout, ScalesLayout, CLayout
-        ]
-        for _ in range(WARMUP_ITERS):
-            ctx.enqueue_function[decode_kernel, decode_kernel](
-                c_tt,
-                a_tt,
-                qweight_tt,
-                scales_tt,
-                m,
-                n,
-                k,
-                grid_dim=(ceildiv(n // 8, DECODE_THREADS), m),
-                block_dim=(DECODE_THREADS, 1),
-            )
-        ctx.synchronize()
-        prob.c.enqueue_fill(0)
-        ctx.synchronize()
-
-        var t0 = perf_counter_ns()
-        for _ in range(BENCH_ITERS):
-            ctx.enqueue_function[decode_kernel, decode_kernel](
-                c_tt,
-                a_tt,
-                qweight_tt,
-                scales_tt,
-                m,
-                n,
-                k,
-                grid_dim=(ceildiv(n // 8, DECODE_THREADS), m),
-                block_dim=(DECODE_THREADS, 1),
+                block_dim=(SPLITK_THREADS, 1),
             )
         ctx.synchronize()
         mean_ms = Float64(perf_counter_ns() - t0) / Float64(BENCH_ITERS) / 1e6
     else:
-        comptime ring_kernel = gemm_w4a16_kernel[
+        comptime ring_kernel = gemm_w4a16_ring_ab_staged_kernel[
             ALayout,
             QWeightLayout,
             QZerosLayout,
